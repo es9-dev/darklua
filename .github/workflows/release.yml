@@ -18,6 +18,9 @@ permissions:
 
 jobs:
   publish-crate:
+    # Only upstream publishes the crate: a fork has no crates.io token, and the
+    # `darklua` name is not a fork's to publish.
+    if: github.repository == 'seaofvoices/darklua'
     name: Publish darklua crate
     runs-on: ubuntu-latest
 
@@ -39,6 +42,7 @@ jobs:
 
   create-release:
     needs: publish-crate
+    if: ${{ !cancelled() && (needs.publish-crate.result == 'success' || needs.publish-crate.result == 'skipped') }}
 
     name: Create release
     runs-on: ubuntu-latest
