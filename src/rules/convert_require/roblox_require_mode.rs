@@ -6,16 +6,17 @@ use crate::{
     rules::{
         convert_require::rojo_sourcemap::RojoSourcemap,
         require::path_utils::{get_relative_parent_path, get_relative_path},
-        Context,
+        Context, RequireModeLike, SingularRequireMode,
     },
-    utils, DarkluaError,
+    utils, DarkluaError, Resources,
 };
 
 use std::path::{Component, Path, PathBuf};
 
 use super::{
     instance_path::{get_parent_instance, script_identifier},
-    RequireMode, RobloxIndexStyle,
+    roblox_require_resolver::{resolve_steps, steps_from_require_call, RobloxAliases, StepsError},
+    RobloxIndexStyle,
 };
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -28,8 +29,8 @@ pub struct RobloxRequireMode {
     cached_sourcemap: Option<RojoSourcemap>,
 }
 
-impl RobloxRequireMode {
-    pub(crate) fn initialize(&mut self, context: &Context) -> DarkluaResult<()> {
+impl RequireModeLike for RobloxRequireMode {
+    fn initialize(&mut self, context: &Context) -> DarkluaResult<()> {
         if let Some(ref rojo_sourcemap_path) = self
             .rojo_sourcemap
             .as_ref()
@@ -58,19 +59,28 @@ impl RobloxRequireMode {
         Ok(())
     }
 
-    pub(crate) fn find_require(
-        &self,
-        _call: &FunctionCall,
-        _context: &Context,
-    ) -> DarkluaResult<Option<PathBuf>> {
-        Err(DarkluaError::custom("unsupported initial require mode")
-            .context("Roblox require mode cannot be used as the current require mode"))
+    fn is_module_folder_name(&self, path: &Path) -> DarkluaResult<bool> {
+        Ok(matches!(
+            path.file_stem().and_then(std::ffi::OsStr::to_str),
+            Some("init")
+        ))
     }
 
-    pub(crate) fn generate_require(
+    fn find_require(
+        &self,
+        call: &FunctionCall,
+        context: &Context,
+    ) -> DarkluaResult<Option<(PathBuf, SingularRequireMode)>> {
+        Ok(
+            parse_roblox(call, context.current_path(), context.resources())?
+                .map(|path| (path, SingularRequireMode::Roblox(self.clone()))),
+        )
+    }
+
+    fn generate_require<T: RequireModeLike>(
         &self,
         require_path: &Path,
-        current: &RequireMode,
+        current: &T,
         context: &Context,
     ) -> DarkluaResult<Option<Arguments>> {
         let source_path = utils::normalize_path(context.current_path());
@@ -146,7 +156,7 @@ impl RobloxRequireMode {
             );
 
             let require_is_module_folder_name =
-                current.is_module_folder_name(&relative_require_path);
+                current.is_module_folder_name(&relative_require_path)?;
             // if we are about to make a require to a path like `./x/y/z/init.lua`
             // we can pop the last component from the path
             let take_components = relative_require_path
@@ -156,7 +166,7 @@ impl RobloxRequireMode {
             let mut path_components = relative_require_path.components().take(take_components);
 
             if let Some(first_component) = path_components.next() {
-                let source_is_module_folder_name = current.is_module_folder_name(&source_path);
+                let source_is_module_folder_name = current.is_module_folder_name(&source_path)?;
 
                 let instance_path = path_components.try_fold(
                     match first_component {
@@ -229,6 +239,28 @@ impl RobloxRequireMode {
                 require_path.display(),
                 source_path.display(),
             )))
+        }
+    }
+}
+
+/// Finds the file loaded by a Roblox instance require, such as
+/// `require(script.Parent.Module)`, written in the module at `source`.
+///
+/// Returns `Ok(None)` when the argument is not an instance path, and an error
+/// when it is one that cannot be resolved.
+pub(crate) fn parse_roblox(
+    call: &FunctionCall,
+    source: &Path,
+    resources: &Resources,
+) -> DarkluaResult<Option<PathBuf>> {
+    match steps_from_require_call(call, &RobloxAliases::default()) {
+        Ok(steps) => resolve_steps(&steps, source, resources)
+            .map(Some)
+            .map_err(|err| err.context("while resolving a Roblox require")),
+        Err(StepsError::NotAnInstancePath(_)) => Ok(None),
+        Err(err @ StepsError::Unsupported(_)) => {
+            Err(DarkluaError::custom(err.message().to_owned())
+                .context("while resolving a Roblox require"))
         }
     }
 }
