@@ -125,14 +125,7 @@ pub(crate) fn read_escaped_string(
                             ));
                         }
 
-                        let mut buf = [0u8; 4];
-
-                        value.extend(
-                            char::from_u32(number)
-                                .expect("unable to convert u32 to char")
-                                .encode_utf8(&mut buf)
-                                .as_bytes(),
-                        );
+                        encode_luau_utf8(number, &mut value);
                     }
                     'z' => {
                         while chars
@@ -204,5 +197,27 @@ where
     match option {
         Some(y) => x == y,
         None => false,
+    }
+}
+
+/// Encodes a `\u{...}` escape the way Luau's lexer does: with UTF-8 bit
+/// patterns, without rejecting surrogates (U+D800 to U+DFFF), which Luau
+/// accepts and which no Rust `char` can hold. The caller ensures the value is
+/// at most U+10FFFF.
+fn encode_luau_utf8(code: u32, value: &mut Vec<u8>) {
+    if code < 0x80 {
+        value.push(code as u8);
+    } else if code < 0x800 {
+        value.push(0xC0 | (code >> 6) as u8);
+        value.push(0x80 | (code & 0x3F) as u8);
+    } else if code < 0x10000 {
+        value.push(0xE0 | (code >> 12) as u8);
+        value.push(0x80 | ((code >> 6) & 0x3F) as u8);
+        value.push(0x80 | (code & 0x3F) as u8);
+    } else {
+        value.push(0xF0 | (code >> 18) as u8);
+        value.push(0x80 | ((code >> 12) & 0x3F) as u8);
+        value.push(0x80 | ((code >> 6) & 0x3F) as u8);
+        value.push(0x80 | (code & 0x3F) as u8);
     }
 }

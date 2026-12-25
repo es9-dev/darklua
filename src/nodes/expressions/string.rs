@@ -334,6 +334,11 @@ mod test {
         escaped_unicode_two_hex_digits("\\u{AB}") => "\u{AB}",
         escaped_unicode_three_digit("\\u{123}") => "\u{123}",
         escaped_unicode_last_value("\\u{10FFFF}") => "\u{10FFFF}",
+        // Luau accepts surrogates and encodes them like any other value
+        // (`#"\u{D800}"` is 3 and its bytes are 237 160 128).
+        escaped_unicode_high_surrogate("\\u{D800}") => b"\xED\xA0\x80",
+        escaped_unicode_low_surrogate("\\u{DFFF}") => b"\xED\xBF\xBF",
+        escaped_unicode_surrogate_pair("\\u{D800}\\u{DFFF}") => b"\xED\xA0\x80\xED\xBF\xBF",
     );
 
     mod invalid_string_errors {

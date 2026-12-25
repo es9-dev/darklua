@@ -586,3 +586,23 @@ mod errors {
         );
     }
 }
+
+#[test]
+fn process_surrogate_unicode_escapes() {
+    // Luau accepts `\u{D800}` and stores the bytes 237 160 128; darklua used
+    // to panic on it while parsing the file.
+    let resources = memory_resources!(
+        "src/test.lua" => "return '\\u{D800}', '\\u{DFFF}'",
+        ".darklua.json" => "{ rules: [], generator: 'readable' }",
+    );
+
+    process(&resources, Options::new("src"))
+        .unwrap()
+        .result()
+        .unwrap();
+
+    assert_eq!(
+        resources.get("src/test.lua").unwrap(),
+        "return '\\237\\160\\128', '\\237\\191\\191'\n"
+    );
+}
