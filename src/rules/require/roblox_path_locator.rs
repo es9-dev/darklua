@@ -40,7 +40,7 @@ impl PathLocator for RobloxPathLocator<'_, '_> {
         call: &FunctionCall,
         source: &Path,
     ) -> Option<(PathBuf, SingularPathLocator<'_, '_>)> {
-        parse_roblox(call, source)
+        parse_roblox(call, source, self.resources)
             .ok()
             .flatten()
             .and_then(|x| {

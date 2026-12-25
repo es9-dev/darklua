@@ -1,13 +1,16 @@
 mod instance_path;
 mod roblox_index_style;
 mod roblox_require_mode;
+mod roblox_require_resolver;
 mod rojo_sourcemap;
 
 use serde::{Deserialize, Serialize};
 
 use crate::frontend::DarkluaResult;
-use crate::nodes::{Arguments, Block, FunctionCall};
-use crate::process::{DefaultVisitor, IdentifierTracker, NodeProcessor, NodeVisitor};
+use crate::nodes::{Arguments, Block, Expression, FunctionAssignment, FunctionCall};
+use crate::process::{
+    DefaultVisitor, IdentifierTracker, NodeProcessor, NodeVisitor, Scope, ScopeVisitor,
+};
 use crate::rules::require::is_require_call;
 use crate::rules::{
     Context, RuleConfiguration, RuleConfigurationError, RuleMetadata, RuleProperties,
@@ -16,7 +19,12 @@ use crate::DarkluaError;
 
 use instance_path::InstancePath;
 pub use roblox_index_style::RobloxIndexStyle;
-pub use roblox_require_mode::{parse_roblox, RobloxRequireMode};
+pub(crate) use roblox_require_mode::parse_roblox;
+pub use roblox_require_mode::RobloxRequireMode;
+use roblox_require_resolver::{
+    remove_unused_aliases, steps_from_require_call, steps_to_expression, ReassignedNames,
+    RobloxAliases,
+};
 
 use super::{verify_required_properties, PathRequireMode, Rule, RuleProcessResult};
 use crate::rules::require::LuauRequireMode;
@@ -150,6 +158,18 @@ pub enum RequireMode {
     Hybrid(Vec<SingularRequireMode>),
 }
 
+impl RequireMode {
+    /// Whether Roblox instance requires are among the requires this mode reads.
+    fn reads_roblox(&self) -> bool {
+        match self {
+            RequireMode::Single(mode) => matches!(mode, SingularRequireMode::Roblox(_)),
+            RequireMode::Hybrid(modes) => modes
+                .iter()
+                .any(|mode| matches!(mode, SingularRequireMode::Roblox(_))),
+        }
+    }
+}
+
 impl Default for RequireMode {
     fn default() -> Self {
         Self::Single(Default::default())
@@ -265,42 +285,111 @@ impl RequireModeLike for RequireMode {
     }
 }
 
+/// The scope of a require conversion: the identifiers in use (so a local
+/// named `require` is respected) and the locals holding an instance path.
+#[derive(Debug, Clone, Default)]
+struct RequireScope {
+    identifiers: IdentifierTracker,
+    aliases: RobloxAliases,
+}
+
+impl Scope for RequireScope {
+    fn push(&mut self) {
+        self.identifiers.push();
+        self.aliases.push();
+    }
+
+    fn pop(&mut self) {
+        self.identifiers.pop();
+        self.aliases.pop();
+    }
+
+    fn insert(&mut self, identifier: &mut String) {
+        self.aliases.insert_other(identifier);
+        self.identifiers.insert(identifier);
+    }
+
+    fn insert_self(&mut self) {
+        self.aliases.insert_other("self");
+        self.identifiers.insert_self();
+    }
+
+    fn insert_local(&mut self, identifier: &mut String, value: Option<&mut Expression>) {
+        let value = value.map(|value| &*value);
+        self.aliases.insert_local(identifier, value);
+        self.identifiers.insert_local(identifier, None);
+    }
+
+    fn insert_local_function(&mut self, function: &mut FunctionAssignment) {
+        let name = function.mutate_identifier().get_name().to_owned();
+        self.aliases.insert_other(&name);
+        self.identifiers.insert_local_function(function);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct RequireConverter<'a> {
-    identifier_tracker: IdentifierTracker,
+    scope: RequireScope,
     current: RequireMode,
     target: SingularRequireMode,
+    strict: bool,
+    errors: Vec<String>,
     context: &'a Context<'a, 'a, 'a>,
 }
 
 impl Deref for RequireConverter<'_> {
-    type Target = IdentifierTracker;
+    type Target = RequireScope;
 
     fn deref(&self) -> &Self::Target {
-        &self.identifier_tracker
+        &self.scope
     }
 }
 
 impl DerefMut for RequireConverter<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.identifier_tracker
+        &mut self.scope
     }
 }
 
 impl<'a> RequireConverter<'a> {
-    fn new(current: RequireMode, target: SingularRequireMode, context: &'a Context) -> Self {
+    fn new(
+        current: RequireMode,
+        target: SingularRequireMode,
+        strict: bool,
+        aliases: RobloxAliases,
+        context: &'a Context,
+    ) -> Self {
         Self {
-            identifier_tracker: IdentifierTracker::new(),
+            scope: RequireScope {
+                identifiers: IdentifierTracker::new(),
+                aliases,
+            },
             current,
             target,
+            strict,
+            errors: Vec::new(),
             context,
         }
     }
 
+    /// A copy of the call with any local alias in its argument expanded to
+    /// the instance path it holds, so `require(Packages.Module)` reads as
+    /// `require(script.Parent:FindFirstChild('Module'))`.
+    fn expand_aliases(&self, call: &FunctionCall) -> Option<FunctionCall> {
+        let steps = steps_from_require_call(call, &self.scope.aliases).ok()?;
+        let expression = steps_to_expression(&steps)?;
+        let mut expanded = call.clone();
+        expanded.set_arguments(Arguments::default().with_argument(expression));
+        Some(expanded)
+    }
+
     fn try_require_conversion(&mut self, call: &mut FunctionCall) -> DarkluaResult<()> {
-        if let Some((mut require_path, require_mode)) =
-            self.current.find_require(call, self.context)?
-        {
+        let expanded = self.expand_aliases(call);
+        let found = self
+            .current
+            .find_require(expanded.as_ref().unwrap_or(call), self.context)?;
+
+        if let Some((mut require_path, require_mode)) = found {
             log::trace!("found require path `{}`", require_path.display());
 
             let file_loader = self
@@ -318,24 +407,49 @@ impl<'a> RequireConverter<'a> {
                 require_path.set_extension(self.context.preferred_lua_extension());
             }
 
-            if let Some(new_arguments) =
-                self.target
-                    .generate_require(&require_path, &require_mode, self.context)?
+            match self
+                .target
+                .generate_require(&require_path, &require_mode, self.context)?
             {
-                call.set_arguments(new_arguments);
+                Some(new_arguments) => call.set_arguments(new_arguments),
+                None if self.strict => {
+                    return Err(DarkluaError::custom(format!(
+                        "unable to generate a require for `{}`",
+                        require_path.display()
+                    )))
+                }
+                None => {}
             }
+        } else if self.strict && !has_string_argument(call) {
+            return Err(DarkluaError::custom(
+                "require argument cannot be resolved statically",
+            ));
         }
         Ok(())
     }
 }
 
+fn has_string_argument(call: &FunctionCall) -> bool {
+    match call.get_arguments() {
+        Arguments::String(_) => true,
+        Arguments::Tuple(tuple) => {
+            matches!(tuple.iter_values().next(), Some(Expression::String(_)))
+        }
+        Arguments::Table(_) => false,
+    }
+}
+
 impl NodeProcessor for RequireConverter<'_> {
     fn process_function_call(&mut self, call: &mut FunctionCall) {
-        if is_require_call(call, self) {
+        if is_require_call(call, &self.scope.identifiers) {
             match self.try_require_conversion(call) {
                 Ok(()) => {}
                 Err(err) => {
-                    log::warn!("{}", err);
+                    if self.strict {
+                        self.errors.push(err.to_string());
+                    } else {
+                        log::warn!("{}", err);
+                    }
                 }
             }
         }
@@ -350,6 +464,7 @@ pub struct ConvertRequire {
     metadata: RuleMetadata,
     current: RequireMode,
     target: SingularRequireMode,
+    strict: bool,
 }
 
 impl Default for ConvertRequire {
@@ -358,6 +473,7 @@ impl Default for ConvertRequire {
             metadata: RuleMetadata::default(),
             current: RequireMode::Single(SingularRequireMode::Path(Default::default())),
             target: SingularRequireMode::Roblox(Default::default()),
+            strict: false,
         }
     }
 }
@@ -374,9 +490,29 @@ impl Rule for ConvertRequire {
             .initialize(context)
             .map_err(|err| err.to_string())?;
 
-        let mut processor = RequireConverter::new(current_mode, target_mode, context);
-        DefaultVisitor::visit_block(block, &mut processor);
-        Ok(())
+        let mut reassigned = ReassignedNames::default();
+        DefaultVisitor::visit_block(block, &mut reassigned);
+        let reassigned = reassigned.into_names();
+        let aliases = RobloxAliases::new(reassigned.clone());
+
+        let mut processor =
+            RequireConverter::new(current_mode, target_mode, self.strict, aliases, context);
+        ScopeVisitor::visit_block(block, &mut processor);
+
+        if self.current.reads_roblox() && !matches!(self.target, SingularRequireMode::Roblox(_)) {
+            remove_unused_aliases(block, &reassigned);
+        }
+
+        if processor.errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "unable to convert {} require(s) in `{}`:\n- {}",
+                processor.errors.len(),
+                context.current_path().display(),
+                processor.errors.join("\n- ")
+            ))
+        }
     }
 }
 
@@ -397,6 +533,9 @@ impl RuleConfiguration for ConvertRequire {
                             message: String::from("target can only be a singular require mode"),
                         })?,
                     };
+                }
+                "strict" => {
+                    self.strict = value.expect_bool(&key)?;
                 }
                 _ => return Err(RuleConfigurationError::UnexpectedProperty(key)),
             }

@@ -1240,3 +1240,226 @@ mod luau_to_roblox_with_sourcemap {
         );
     }
 }
+
+mod roblox_to_luau {
+    use super::*;
+
+    const CONFIG: &str =
+        "{ rules: [{ rule: 'convert_require', current: 'roblox', target: 'luau' }], generator: \"retain_lines\" }";
+    const STRICT_CONFIG: &str =
+        "{ rules: [{ rule: 'convert_require', current: 'roblox', target: 'luau', strict: true }], generator: \"retain_lines\" }";
+
+    fn expect_process_error(resources: &Resources, file_name: &str, expect_message: &str) {
+        let errors = darklua_core::process(resources, Options::new(file_name))
+            .unwrap()
+            .result()
+            .unwrap_err();
+        let message = errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            message.contains(expect_message),
+            "expected an error containing `{}`, got:\n{}",
+            expect_message,
+            message
+        );
+    }
+
+    #[test]
+    fn convert_child_of_init_module() {
+        let resources = memory_resources!(
+            "src/init.lua" => "local value = require(script.value)",
+            "src/value.lua" => "return nil",
+            ".darklua.json" => CONFIG,
+        );
+        expect_file_process(
+            &resources,
+            "src/init.lua",
+            "local value = require('@self/value')",
+        );
+    }
+
+    #[test]
+    fn convert_sibling_of_init_module() {
+        let resources = memory_resources!(
+            "src/init.lua" => "local value = require(script.Parent.value)",
+            "value.lua" => "return nil",
+            ".darklua.json" => CONFIG,
+        );
+        expect_file_process(
+            &resources,
+            "src/init.lua",
+            "local value = require('./value')",
+        );
+    }
+
+    #[test]
+    fn convert_sibling_of_module() {
+        let resources = memory_resources!(
+            "src/module.lua" => "local value = require(script.Parent.value)",
+            "src/value.lua" => "return nil",
+            ".darklua.json" => CONFIG,
+        );
+        expect_file_process(
+            &resources,
+            "src/module.lua",
+            "local value = require('./value')",
+        );
+    }
+
+    #[test]
+    fn convert_find_first_child_wait_for_child_and_string_index() {
+        let resources = memory_resources!(
+            "src/module.lua" => "local a = require(script.Parent:FindFirstChild('a'))\nlocal b = require(script.Parent:WaitForChild('b', 5))\nlocal c = require(script.Parent['c.roblox'])",
+            "src/a.lua" => "return nil",
+            "src/b.lua" => "return nil",
+            "src/c.roblox.lua" => "return nil",
+            ".darklua.json" => CONFIG,
+        );
+        expect_file_process(
+            &resources,
+            "src/module.lua",
+            "local a = require('./a')\nlocal b = require('./b')\nlocal c = require('./c.roblox')",
+        );
+    }
+
+    #[test]
+    fn convert_through_alias_and_remove_it() {
+        let resources = memory_resources!(
+            "src/module.lua" => "local Packages = script.Parent\nlocal value = require(Packages.value)\nreturn value",
+            "src/value.lua" => "return nil",
+            ".darklua.json" => CONFIG,
+        );
+        expect_file_process(
+            &resources,
+            "src/module.lua",
+            "\nlocal value = require('./value')\nreturn value",
+        );
+    }
+
+    #[test]
+    fn convert_through_alias_of_alias() {
+        let resources = memory_resources!(
+            "src/module.lua" => "local Root = script.Parent\nlocal Lib = Root.lib\nlocal value = require(Lib.value)",
+            "src/lib/value.lua" => "return nil",
+            ".darklua.json" => CONFIG,
+        );
+        expect_file_process(
+            &resources,
+            "src/module.lua",
+            "\n\nlocal value = require('./lib/value')",
+        );
+    }
+
+    #[test]
+    fn keep_alias_used_outside_requires() {
+        let resources = memory_resources!(
+            "src/module.lua" => "local Packages = script.Parent\nlocal value = require(Packages.value)\nprint(Packages.Name)",
+            "src/value.lua" => "return nil",
+            ".darklua.json" => CONFIG,
+        );
+        expect_file_process(
+            &resources,
+            "src/module.lua",
+            "local Packages = script.Parent\nlocal value = require('./value')\nprint(Packages.Name)",
+        );
+    }
+
+    #[test]
+    fn do_not_resolve_reassigned_alias() {
+        let resources = memory_resources!(
+            "src/module.lua" => "local Packages = script.Parent\nPackages = other\nlocal value = require(Packages.value)",
+            "src/value.lua" => "return nil",
+            ".darklua.json" => STRICT_CONFIG,
+        );
+        expect_process_error(
+            &resources,
+            "src/module.lua",
+            "cannot be resolved statically",
+        );
+    }
+
+    #[test]
+    fn do_not_resolve_alias_shadowed_by_parameter() {
+        let resources = memory_resources!(
+            "src/module.lua" => "local Packages = script.Parent\nlocal function f(Packages)\n\treturn require(Packages.value)\nend",
+            "src/value.lua" => "return nil",
+            ".darklua.json" => STRICT_CONFIG,
+        );
+        expect_process_error(
+            &resources,
+            "src/module.lua",
+            "cannot be resolved statically",
+        );
+    }
+
+    #[test]
+    fn convert_through_project_file_path() {
+        // The layout Wally and pesde install: a linker module requiring a
+        // package folder whose `default.project.json` maps it to `src`.
+        let resources = memory_resources!(
+            "packages/Lib.lua" => "return require(script.Parent:FindFirstChild('_index'):FindFirstChild('lib@1.0.0'):FindFirstChild('lib'))",
+            "packages/_index/lib@1.0.0/lib/default.project.json" => "{ \"name\": \"lib\", \"tree\": { \"$path\": \"src\" } }",
+            "packages/_index/lib@1.0.0/lib/src/init.lua" => "local Packages = script.Parent\nreturn require(Packages.Dependency)",
+            "packages/_index/lib@1.0.0/Dependency.lua" => "return nil",
+            ".darklua.json" => CONFIG,
+        );
+        expect_file_process(
+            &resources,
+            "packages/Lib.lua",
+            "return require('./_index/lib@1.0.0/lib/src')",
+        );
+        expect_file_process(
+            &resources,
+            "packages/_index/lib@1.0.0/lib/src/init.lua",
+            "\nreturn require('../Dependency')",
+        );
+    }
+
+    #[test]
+    fn leave_string_requires_alone_in_strict_mode() {
+        let resources = memory_resources!(
+            "src/module.lua" => "local value = require('./value')",
+            "src/value.lua" => "return nil",
+            ".darklua.json" => STRICT_CONFIG,
+        );
+        expect_file_process(
+            &resources,
+            "src/module.lua",
+            "local value = require('./value')",
+        );
+    }
+
+    #[test]
+    fn strict_mode_fails_on_missing_child() {
+        let resources = memory_resources!(
+            "src/module.lua" => "local value = require(script.Parent.missing)",
+            ".darklua.json" => STRICT_CONFIG,
+        );
+        expect_process_error(&resources, "src/module.lua", "no child `missing`");
+    }
+
+    #[test]
+    fn strict_mode_fails_on_dynamic_require() {
+        let resources = memory_resources!(
+            "src/module.lua" => "local name = 'value'\nlocal value = require(script.Parent[name])",
+            ".darklua.json" => STRICT_CONFIG,
+        );
+        expect_process_error(&resources, "src/module.lua", "string literal");
+    }
+
+    #[test]
+    fn non_strict_mode_leaves_unresolved_require() {
+        let resources = memory_resources!(
+            "src/module.lua" => "local value = require(script.Parent.missing)",
+            ".darklua.json" => CONFIG,
+        );
+        expect_file_process(
+            &resources,
+            "src/module.lua",
+            "local value = require(script.Parent.missing)",
+        );
+    }
+}
