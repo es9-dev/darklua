@@ -73,6 +73,7 @@ jobs:
 
   build:
     needs: create-release
+    if: ${{ !cancelled() && needs.create-release.result == 'success' }}
 
     strategy:
       fail-fast: false
